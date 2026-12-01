@@ -1,5 +1,4 @@
-datasets/dados_censo_escolar/microdados_censo_escolar_2025_v2/
-dados_censo_escolar/
+datasets/
 __pycache__/
 .env
 .venv/
