@@ -337,7 +337,7 @@ def main() -> int:
         log.error(
             "Arquivo de origem não encontrado: %s\n"
             "Baixe os microdados do Censo Escolar 2025 no INEP, extraia em "
-            "datasets/dados_censo_escolar/ ou ajuste CSV_PATH no .env.",
+            "datasets/ ou ajuste CSV_PATH no .env.",
             csv_path,
         )
         return 1
