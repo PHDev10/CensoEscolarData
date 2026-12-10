@@ -1,77 +1,45 @@
-import os
 import sys
-from pathlib import Path
 
 import pandas as pd
 from psycopg2.extras import execute_values
 
-from extractor import (
-    BASE_DIR,
-    SEPARATOR,
-    carregar_configuracao,
-    conectar,
-    detectar_encoding,
-    log,
-)
+from comum import contar, executar_rotina, exigir_tabelas, ler_csv_origem
+from extractor import log
 
 COLUNAS_CSV = {
+    "NU_ANO_CENSO": "ano_censo",
     "CO_ENTIDADE": "co_entidade",
     "CO_CURSO_EDUC_PROFISSIONAL": "co_curso",
     "NO_CURSO_EDUC_PROFISSIONAL": "no_curso",
+    "ID_AREA_CURSO_PROFISSIONAL": "co_area",
+    "NO_AREA_CURSO_PROFISSIONAL": "no_area",
+    "QT_CURSO_TEC": "qt_cursos",
+    "QT_MAT_CURSO_TEC": "qt_matriculas",
 }
-TABELAS = ("instituicoes", "cursos", "instituicao_curso")
+COLUNAS_TEXTO = ["no_curso", "no_area"]
+COLUNAS_NUMERICAS = [c for c in COLUNAS_CSV.values() if c not in COLUNAS_TEXTO]
+CAMPOS_CURSO = ["co_curso", "no_curso", "co_area", "no_area"]
 
-# Referência para as 13 UFs carregadas (Nordeste + Sudeste); divergir só gera aviso.
 VINCULOS_ESPERADOS = 23_066
 CURSOS_ESPERADOS = 185
 ESCOLAS_ESPERADAS = 8_633
 
 
-def resolver_csv_cursos() -> Path:
-    """Lê CSV_CURSOS_PATH do .env (já carregado) e falha cedo se não existir."""
-    valor = os.getenv("CSV_CURSOS_PATH")
-    if not valor:
-        raise ValueError(
-            "Variável ausente no .env: CSV_CURSOS_PATH. "
-            "Copie-a do .env.example para o seu .env."
-        )
-    caminho = BASE_DIR / valor
-    if not caminho.is_file():
-        raise ValueError(
-            f"Arquivo de cursos não encontrado: {caminho}\n"
-            "Extraia os microdados do INEP em datasets/ ou ajuste CSV_CURSOS_PATH no .env."
-        )
-    return caminho
-
-
-def validar_colunas_origem(csv_path: Path, encoding: str) -> None:
-    header = pd.read_csv(
-        csv_path, sep=SEPARATOR, encoding=encoding, nrows=0
-    ).columns.tolist()
-    faltando = [c for c in COLUNAS_CSV if c not in header]
-    if faltando:
-        raise ValueError(f"Colunas ausentes no arquivo {csv_path.name}: {faltando}")
-    log.info("Validação OK: colunas de cursos presentes em %s.", csv_path.name)
-
-
-def ler_vinculos(csv_path: Path, encoding: str) -> pd.DataFrame:
-    """Lê só as 3 colunas, descarta linhas inválidas e deduplica por (escola, curso)."""
-    df = pd.read_csv(
-        csv_path,
-        sep=SEPARATOR,
-        encoding=encoding,
-        usecols=list(COLUNAS_CSV),
-        dtype=str,
-    ).rename(columns=COLUNAS_CSV)
-
-    df["no_curso"] = df["no_curso"].str.strip()
-    for coluna in ("co_entidade", "co_curso"):
+def ler_vinculos() -> pd.DataFrame:
+    df = ler_csv_origem("CSV_CURSOS_PATH", list(COLUNAS_CSV)).rename(
+        columns=COLUNAS_CSV
+    )
+    for coluna in COLUNAS_TEXTO:
+        df[coluna] = df[coluna].str.strip()
+    for coluna in COLUNAS_NUMERICAS:
         df[coluna] = pd.to_numeric(df[coluna], errors="coerce")
 
-    invalidas = df.isna().any(axis=1) | (df["no_curso"] == "")
+    invalidas = df.isna().any(axis=1) | (df[COLUNAS_TEXTO] == "").any(axis=1)
     if invalidas.any():
-        log.warning("%d linhas com valor ausente/inválido descartadas.", invalidas.sum())
-    df = df[~invalidas].astype({"co_entidade": int, "co_curso": int})
+        log.warning(
+            "%d linhas com valor ausente/inválido descartadas.", invalidas.sum()
+        )
+    df = df[~invalidas].astype({coluna: int for coluna in COLUNAS_NUMERICAS})
 
     total = len(df)
     df = df.drop_duplicates(["co_entidade", "co_curso"])
@@ -84,76 +52,69 @@ def ler_vinculos(csv_path: Path, encoding: str) -> pd.DataFrame:
 
 
 def extrair_cursos(vinculos: pd.DataFrame) -> pd.DataFrame:
-    """Um registro por co_curso; se o nome divergir entre linhas, vale o primeiro."""
-    divergentes = vinculos.groupby("co_curso")["no_curso"].nunique().gt(1).sum()
+    cursos = vinculos[CAMPOS_CURSO].drop_duplicates()
+    divergentes = cursos["co_curso"].duplicated().sum()
     if divergentes:
-        log.warning("%d cursos com mais de um nome; mantido o primeiro.", divergentes)
-    return vinculos.drop_duplicates("co_curso")[["co_curso", "no_curso"]].sort_values(
-        "co_curso"
-    )
-
-
-def verificar_tabelas(cursor) -> list[str]:
-    """Retorna as tabelas necessárias que ainda não existem."""
-    ausentes = []
-    for tabela in TABELAS:
-        cursor.execute("SELECT to_regclass(%s) IS NOT NULL", (f"public.{tabela}",))
-        if not cursor.fetchone()[0]:
-            ausentes.append(tabela)
-    return ausentes
-
-
-def contar(cursor, tabela: str) -> int:
-    cursor.execute(f"SELECT COUNT(*) FROM {tabela}")
-    return cursor.fetchone()[0]
+        log.warning(
+            "%d divergências de nome/área por curso; mantida a 1ª.", divergentes
+        )
+    return cursos.drop_duplicates("co_curso").sort_values("co_curso")
 
 
 def mapa_instituicoes(cursor) -> dict[int, int]:
-    cursor.execute("SELECT co_entidade, id FROM instituicoes")
+    cursor.execute(
+        "SELECT co_entidade, id FROM tb_instituicao_ensino ORDER BY ativo, id"
+    )
     return dict(cursor.fetchall())
 
 
 def mapa_cursos(cursor, codigos: list[int]) -> dict[int, int]:
     cursor.execute(
-        "SELECT co_curso, id FROM cursos WHERE co_curso = ANY(%s)", (codigos,)
+        "SELECT co_curso, id FROM tb_curso_tecnico WHERE co_curso = ANY(%s)",
+        (codigos,),
     )
     return dict(cursor.fetchall())
 
 
-def inserir_cursos(cursor, cursos: pd.DataFrame) -> None:
+def upsert_cursos(cursor, cursos: pd.DataFrame) -> None:
     execute_values(
         cursor,
-        "INSERT INTO cursos (co_curso, no_curso) VALUES %s "
-        "ON CONFLICT (co_curso) DO NOTHING",
-        [(int(co), nome) for co, nome in cursos.itertuples(index=False, name=None)],
+        "INSERT INTO tb_curso_tecnico (co_curso, no_curso, co_area, no_area) VALUES %s "
+        "ON CONFLICT (co_curso) DO UPDATE SET no_curso = EXCLUDED.no_curso, "
+        "co_area = EXCLUDED.co_area, no_area = EXCLUDED.no_area",
+        [
+            (int(co), nome, int(co_area), no_area)
+            for co, nome, co_area, no_area in cursos.itertuples(index=False, name=None)
+        ],
     )
 
 
-def inserir_vinculos(cursor, pares: list[tuple[int, int]]) -> None:
+def upsert_vinculos(cursor, linhas: list[tuple]) -> None:
     execute_values(
         cursor,
-        "INSERT INTO instituicao_curso (instituicao_id, curso_id) VALUES %s",
-        pares,
+        "INSERT INTO tb_instituicao_curso "
+        "(instituicao_id, curso_id, ano_censo, qt_cursos, qt_matriculas) VALUES %s "
+        "ON CONFLICT (instituicao_id, curso_id) DO UPDATE SET "
+        "ano_censo = EXCLUDED.ano_censo, qt_cursos = EXCLUDED.qt_cursos, "
+        "qt_matriculas = EXCLUDED.qt_matriculas",
+        linhas,
         page_size=5_000,
     )
 
 
-def conferir_carga(cursor, esperados_inseridos: int) -> None:
-    """Resume o que ficou no banco e avisa se divergir dos valores de referência."""
-    total_cursos = contar(cursor, "cursos")
-    total_vinculos = contar(cursor, "instituicao_curso")
-    cursor.execute("SELECT COUNT(DISTINCT instituicao_id) FROM instituicao_curso")
+def conferir_carga(cursor) -> None:
+    total_cursos = contar(cursor, "tb_curso_tecnico")
+    total_vinculos = contar(cursor, "tb_instituicao_curso")
+    cursor.execute("SELECT COUNT(DISTINCT instituicao_id) FROM tb_instituicao_curso")
     escolas_com_curso = cursor.fetchone()[0]
-    cursor.execute(
-        """
+    cursor.execute("""
         SELECT c.co_curso, c.no_curso, COUNT(*) AS escolas
-        FROM instituicao_curso ic
-        JOIN cursos c ON c.id = ic.curso_id
+        FROM tb_instituicao_curso ic
+        JOIN tb_curso_tecnico c ON c.id = ic.curso_id
         GROUP BY c.id
         ORDER BY escolas DESC, c.no_curso
         LIMIT 5
-        """
-    )
+        """)
     top5 = cursor.fetchall()
 
     log.info(
@@ -165,11 +126,6 @@ def conferir_carga(cursor, esperados_inseridos: int) -> None:
     for co_curso, no_curso, escolas in top5:
         log.info("  Top curso: %s - %s (%d instituições)", co_curso, no_curso, escolas)
 
-    if total_vinculos != esperados_inseridos:
-        raise RuntimeError(
-            f"Vínculos no banco ({total_vinculos}) diferem dos inseridos "
-            f"({esperados_inseridos})."
-        )
     obtidos = (total_vinculos, total_cursos, escolas_com_curso)
     esperados = (VINCULOS_ESPERADOS, CURSOS_ESPERADOS, ESCOLAS_ESPERADAS)
     if obtidos != esperados:
@@ -181,83 +137,38 @@ def conferir_carga(cursor, esperados_inseridos: int) -> None:
         )
 
 
-def executar_carga(conexao, vinculos: pd.DataFrame) -> bool:
-    """Grava cursos e vínculos em uma única transação. Retorna True se confirmada."""
-    with conexao.cursor() as cursor:
-        ausentes = verificar_tabelas(cursor)
-        if ausentes:
-            log.error(
-                "Tabelas ausentes: %s. Rode antes 'python src/extractor.py' e "
-                "'python src/criar_tabelas_cursos.py'; nada foi alterado.",
-                ", ".join(ausentes),
-            )
-            conexao.rollback()
-            return False
+def carregar_cursos(cursor, vinculos: pd.DataFrame) -> None:
+    exigir_tabelas(
+        cursor, "tb_instituicao_ensino", "tb_curso_tecnico", "tb_instituicao_curso"
+    )
 
-        existentes = contar(cursor, "instituicao_curso")
-        if existentes > 0:
-            log.error(
-                "A tabela instituicao_curso já tem %d registros. Carga abortada para "
-                "não duplicar dados; nada foi alterado.",
-                existentes,
-            )
-            conexao.rollback()
-            return False
+    ids_instituicao = mapa_instituicoes(cursor)
+    conhecidos = vinculos["co_entidade"].isin(ids_instituicao)
+    log.info(
+        "Vínculos descartados (escola fora de tb_instituicao_ensino): %d; mantidos: %d.",
+        (~conhecidos).sum(),
+        conhecidos.sum(),
+    )
+    vinculos = vinculos[conhecidos]
 
-        ids_instituicao = mapa_instituicoes(cursor)
-        conhecidos = vinculos["co_entidade"].isin(ids_instituicao)
-        log.info(
-            "Vínculos descartados (escola fora de instituicoes): %d; mantidos: %d.",
-            (~conhecidos).sum(),
-            conhecidos.sum(),
+    cursos = extrair_cursos(vinculos)
+    upsert_cursos(cursor, cursos)
+    ids_curso = mapa_cursos(cursor, [int(c) for c in cursos["co_curso"]])
+
+    linhas = [
+        (
+            ids_instituicao[int(v.co_entidade)],
+            ids_curso[int(v.co_curso)],
+            int(v.ano_censo),
+            int(v.qt_cursos),
+            int(v.qt_matriculas),
         )
-        vinculos = vinculos[conhecidos]
-
-        # Só entram em `cursos` os cursos que têm ao menos uma escola carregada.
-        cursos = extrair_cursos(vinculos)
-        inserir_cursos(cursor, cursos)
-        ids_curso = mapa_cursos(cursor, [int(c) for c in cursos["co_curso"]])
-
-        pares = [
-            (ids_instituicao[int(entidade)], ids_curso[int(curso)])
-            for entidade, curso in zip(vinculos["co_entidade"], vinculos["co_curso"])
-        ]
-        inserir_vinculos(cursor, pares)
-        log.info("Inseridos: %d cursos e %d vínculos.", len(cursos), len(pares))
-
-        conferir_carga(cursor, len(pares))
-
-    conexao.commit()
-    return True
-
-
-def main() -> int:
-    try:
-        config = carregar_configuracao()
-        csv_path = resolver_csv_cursos()
-        encoding = detectar_encoding(csv_path)
-        validar_colunas_origem(csv_path, encoding)
-        vinculos = ler_vinculos(csv_path, encoding)
-    except ValueError as erro:
-        log.error("%s", erro)
-        return 1
-
-    conexao = conectar(config["banco"])
-    if conexao is None:
-        return 1
-
-    try:
-        if not executar_carga(conexao, vinculos):
-            return 1
-        log.info("Carga de cursos confirmada (commit) no banco %s.", config["banco"]["dbname"])
-        return 0
-    except Exception:
-        conexao.rollback()
-        log.exception("Erro fatal na carga de cursos; transação revertida, nada gravado.")
-        return 1
-    finally:
-        conexao.close()
+        for v in vinculos.itertuples(index=False)
+    ]
+    upsert_vinculos(cursor, linhas)
+    log.info("Gravados (upsert): %d cursos e %d vínculos.", len(cursos), len(linhas))
+    conferir_carga(cursor)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(executar_rotina(ler_vinculos, carregar_cursos))

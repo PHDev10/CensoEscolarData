@@ -1,18 +1,20 @@
 # CensoEscolarData
 
-Extrai os microdados do Censo Escolar 2025 (INEP), filtra as escolas do Nordeste e do Sudeste e faz a **carga inicial** na tabela `instituicoes` de um PostgreSQL rodando em Docker. Este repositório não tem endpoints: a API que consome o banco é o CensoEscolarApi.
+Extrai os microdados do Censo Escolar 2025 (INEP), filtra as escolas do Nordeste e do Sudeste (13 UFs) e monta o banco PostgreSQL (Docker) com as instituições de ensino, os indicadores de infraestrutura, as UFs, os municípios e os cursos técnicos. Este repositório não tem endpoints: a API que consome o banco é o CensoEscolarApi.
 
-## 1. Baixar o CSV
+## 1. Baixar os CSV
 
 Baixe os microdados do Censo Escolar 2025: https://www.gov.br/inep/pt-br/acesso-a-informacao/dados-abertos/microdados/censo-escolar
 
-Extraia o conteúdo em `datasets/`. O arquivo usado é:
+Extraia o conteúdo em `datasets/`. Os arquivos usados ficam em `datasets/microdados_censo_escolar_2025_v2/dados/`:
 
-```
-datasets/microdados_censo_escolar_2025_v2/dados/Tabela_Matricula_2025_V2.csv
-```
+| Arquivo | Usado para |
+|---|---|
+| `Tabela_Matricula_2025_V2.csv` | instituições de ensino |
+| `Tabela_Escola_2025_V2.csv` | UFs, municípios e indicadores de infraestrutura |
+| `Tabela_Curso_Tecnico_2025_V2.csv` | cursos técnicos e vínculo com as instituições |
 
-A pasta `datasets/` é ignorada pelo git (os CSV têm cerca de 500 MB).
+A pasta `datasets/` é ignorada pelo git (os CSV têm cerca de 500 MB). Todas as tabelas são geradas a partir desses arquivos.
 
 ## 2. Subir o PostgreSQL (Docker)
 
@@ -44,14 +46,15 @@ Edite o `.env` e troque `<sua_senha_aqui>` pela mesma senha usada no `docker run
 |---|---|
 | `DB_HOST` / `DB_PORT` | Endereço e porta do host (`localhost` / `5435`) |
 | `DB_NAME` / `DB_USER` / `DB_PASSWORD` | Banco, usuário e senha |
-| `CSV_PATH` | Caminho do CSV, relativo à raiz do projeto |
-| `CSV_CURSOS_PATH` | Caminho do CSV de cursos técnicos (usado só em `carga_cursos.py`), relativo à raiz |
+| `CSV_PATH` | CSV de matrículas (usado pelo `extractor.py`), relativo à raiz do projeto |
+| `CSV_CURSOS_PATH` | CSV de cursos técnicos (usado por `carga_cursos.py`) |
+| `CSV_ESCOLA_PATH` | CSV de escolas (usado por `carga_referencias.py` e `carga_indicadores.py`) |
 
 ## 4. Instalar as dependências
 
 ```bash
 python -m venv .venv
-source .venv/bin/activate
+source .venv/bin/activate      # no Windows: .venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 ```
 
@@ -59,77 +62,126 @@ pip install -r requirements.txt
 
 ## 5. Executar a carga
 
+Nesta ordem:
+
 ```bash
-python src/extractor.py
+python src/extractor.py           # 1. carrega tb_instituicao_ensino
+python src/atualizar_esquema.py   # 2. cria tabelas, colunas e índices
+python src/carga_referencias.py   # 3. carrega tb_uf e tb_municipio e cria as FKs
+python src/carga_indicadores.py   # 4. preenche os indicadores is_*
+python src/carga_cursos.py        # 5. carrega cursos técnicos e vínculos
 ```
 
-- Tudo é gravado em **uma única transação**: se algo falhar, nada fica gravado.
-- Se a tabela `instituicoes` já tiver registros, a carga é abortada sem alterar nada.
-- Ao final, o script confere `COUNT(*)` e `GROUP BY sg_uf` no banco contra o que foi lido. Referência: 120.222 escolas em 13 UFs.
+> **Banco que já tem os dados com os nomes antigos** (`instituicoes`, `cursos`, `instituicao_curso`): **não rode o `extractor.py`**. Comece pelo `atualizar_esquema.py`, que renomeia as tabelas sem perder dados. Se o extrator rodar antes, ele cria uma `tb_instituicao_ensino` ao lado da tabela antiga, e o `atualizar_esquema.py` aborta.
 
-## 6. Conferir no banco
+- Cada script grava em **uma única transação**: se algo falhar, nada fica gravado.
+- Os scripts 2 a 5 podem ser executados de novo sem duplicar dados.
+- O `extractor.py` faz só a carga inicial: se a tabela já tiver registros, aborta sem alterar nada.
+
+## 6. Tabelas e relações
+
+O banco tem 6 tabelas. Cinco são deste projeto:
+
+| Tabela | Conteúdo | Linhas |
+|---|---|---|
+| `tb_instituicao_ensino` | escolas, matrículas e os 7 indicadores | 120.222 |
+| `tb_uf` | unidades da federação | 13 |
+| `tb_municipio` | municípios | 3.462 |
+| `tb_curso_tecnico` | cursos técnicos, com a área de cada um | 185 |
+| `tb_instituicao_curso` | vínculo entre instituição e curso | 23.066 |
+
+A sexta é a `tb_usuario`, criada pela API; este projeto não a cria nem altera.
+
+Relações:
+
+- `tb_uf` 1:N `tb_municipio` (`tb_municipio.co_uf` → `tb_uf.co_uf`)
+- `tb_municipio` 1:N `tb_instituicao_ensino` (`tb_instituicao_ensino.co_municipio` → `tb_municipio.co_municipio`)
+- `tb_uf` 1:N `tb_instituicao_ensino` (`tb_instituicao_ensino.co_uf` → `tb_uf.co_uf`)
+- `tb_instituicao_ensino` N:N `tb_curso_tecnico`, pela tabela associativa `tb_instituicao_curso`:
+  - `instituicao_id` → `tb_instituicao_ensino.id` (`ON DELETE CASCADE`)
+  - `curso_id` → `tb_curso_tecnico.id` (`ON DELETE CASCADE`)
+  - chave primária composta (`instituicao_id`, `curso_id`)
+
+## 7. Indicadores de infraestrutura
+
+Sete colunas `INTEGER` (0 ou 1) em `tb_instituicao_ensino`, vindas de `Tabela_Escola_2025_V2.csv`:
+
+| Coluna | Origem no CSV | Regra |
+|---|---|---|
+| `is_internet` | `IN_INTERNET` | direta |
+| `is_biblioteca` | `IN_BIBLIOTECA` | direta |
+| `is_laboratorio_informatica` | `IN_LABORATORIO_INFORMATICA` | direta |
+| `is_quadra_esportes` | `IN_QUADRA_ESPORTES` | direta |
+| `is_acessibilidade` | `IN_ACESSIBILIDADE_INEXISTENTE` | **invertida**: `1 - valor` |
+| `is_agua_potavel` | `IN_AGUA_POTAVEL` | direta (as outras `IN_AGUA_*` indicam a origem da água e não entram) |
+| `is_esgoto` | `IN_ESGOTO_INEXISTENTE` | **invertida**: `1 - valor` |
+
+Nas duas invertidas o INEP marca a **ausência** do recurso. A acessibilidade assim calculada equivale a ter ao menos um dos recursos `IN_ACESSIBILIDADE_*`.
+
+Para contar escolas com um recurso, use `SUM(coluna)` ou `COUNT(*) FILTER (WHERE coluna = 1)`. **Nunca `COUNT(coluna)`**, que conta também os zeros.
+
+## 8. Cursos técnicos
+
+A origem é `Tabela_Curso_Tecnico_2025_V2.csv`, que lista os cursos de educação profissional técnica de cada escola:
+
+| Coluna no CSV | Coluna no banco |
+|---|---|
+| `CO_CURSO_EDUC_PROFISSIONAL` / `NO_CURSO_EDUC_PROFISSIONAL` | `tb_curso_tecnico.co_curso` / `no_curso` |
+| `ID_AREA_CURSO_PROFISSIONAL` / `NO_AREA_CURSO_PROFISSIONAL` | `tb_curso_tecnico.co_area` / `no_area` |
+| `NU_ANO_CENSO` | `tb_instituicao_curso.ano_censo` |
+| `QT_CURSO_TEC` (vale sempre 1 nestes dados) | `tb_instituicao_curso.qt_cursos` |
+| `QT_MAT_CURSO_TEC` | `tb_instituicao_curso.qt_matriculas` |
+
+Só entram os vínculos de escolas que existem em `tb_instituicao_ensino` e apenas os cursos oferecidos por elas. Referência: 23.066 vínculos, 185 cursos e 8.633 escolas com curso.
+
+## 9. Conferir no banco
 
 ```bash
 docker exec -it postgres20262 psql -U postgres -d censoescolar
 ```
 
 ```sql
-SELECT COUNT(*) FROM instituicoes;
-SELECT sg_uf, COUNT(*) FROM instituicoes GROUP BY sg_uf ORDER BY sg_uf;
-\d instituicoes
-\q
-```
+-- contagens
+SELECT COUNT(*) FROM tb_instituicao_ensino WHERE ativo = 1;            -- 120222
+SELECT COUNT(*) FROM tb_uf;                                            -- 13
+SELECT COUNT(*) FROM tb_municipio;                                     -- 3462
+SELECT COUNT(*) FROM tb_curso_tecnico;                                 -- 185
+SELECT COUNT(*) FROM tb_instituicao_curso;                             -- 23066
+SELECT COUNT(DISTINCT instituicao_id) FROM tb_instituicao_curso;       -- 8633
 
-## 7. Cursos (relação N:N)
+-- carga inteira
+SELECT SUM(is_acessibilidade), SUM(is_agua_potavel)
+FROM tb_instituicao_ensino;                                            -- 93531 | 117721
 
-Uma instituição pode oferecer vários cursos e um mesmo curso é oferecido por várias instituições. Essa relação **N:N** fica em três tabelas:
-
-- `instituicoes`: as escolas, já carregadas pelo `extractor.py`.
-- `cursos`: um registro por curso (`co_curso` único e `no_curso`).
-- `instituicao_curso`: tabela associativa, com uma linha por par (`instituicao_id`, `curso_id`). A chave primária é composta pelas duas colunas, as duas chaves estrangeiras têm `ON DELETE CASCADE` e há um índice em `curso_id`.
-
-**Origem dos dados:** `Tabela_Curso_Tecnico_2025_V2.csv`, dos microdados do Censo Escolar 2025 (INEP), que lista os cursos de educação profissional técnica de cada escola. São usadas as colunas `CO_ENTIDADE`, `CO_CURSO_EDUC_PROFISSIONAL` (código) e `NO_CURSO_EDUC_PROFISSIONAL` (nome). O arquivo vem em `latin1`, o que o script detecta sozinho. O caminho vem do `CSV_CURSOS_PATH` no `.env`:
-
-```
-datasets/microdados_censo_escolar_2025_v2/dados/Tabela_Curso_Tecnico_2025_V2.csv
-```
-
-Só entram os vínculos de escolas que existem em `instituicoes` (as 13 UFs carregadas) e apenas os cursos oferecidos por elas.
-
-**Ordem de execução** (com o `.venv` ativo):
-
-```bash
-python src/extractor.py              # 1. carrega instituicoes
-python src/criar_tabelas_cursos.py   # 2. cria cursos e instituicao_curso
-python src/carga_cursos.py           # 3. carrega cursos e vínculos
-```
-
-- `criar_tabelas_cursos.py` é idempotente (`IF NOT EXISTS`) e exige que `instituicoes` exista.
-- `carga_cursos.py` grava tudo em **uma única transação**. Se as tabelas não existirem ou se `instituicao_curso` já tiver registros, aborta sem alterar nada.
-- Ao final, o script confere no banco o total de cursos, de vínculos, de escolas com curso e os 5 cursos com mais instituições. Referência: 23.066 vínculos, 185 cursos e 8.633 escolas com curso (divergência gera só um aviso no log).
-
-Consultas de conferência (`docker exec -it postgres20262 psql -U postgres -d censoescolar`):
-
-```sql
-SELECT COUNT(*) FROM cursos;                                   -- 185
-SELECT COUNT(*) FROM instituicao_curso;                        -- 23066
-SELECT COUNT(DISTINCT instituicao_id) FROM instituicao_curso;  -- 8633
+-- indicadores da Paraíba
+SELECT COUNT(*), SUM(is_internet), SUM(is_biblioteca), SUM(is_laboratorio_informatica),
+       SUM(is_quadra_esportes), SUM(is_acessibilidade), SUM(is_agua_potavel), SUM(is_esgoto)
+FROM tb_instituicao_ensino i
+INNER JOIN tb_municipio m ON i.co_municipio = m.co_municipio
+WHERE m.co_uf = 25 AND i.ativo = 1;
+-- 4624 | 4379 | 1502 | 866 | 1164 | 3785 | 4595 | 4584
 
 -- 5 cursos com mais instituições
 SELECT c.co_curso, c.no_curso, COUNT(*) AS instituicoes
-FROM instituicao_curso ic
-JOIN cursos c ON c.id = ic.curso_id
+FROM tb_instituicao_curso ic
+JOIN tb_curso_tecnico c ON c.id = ic.curso_id
 GROUP BY c.id
 ORDER BY instituicoes DESC, c.no_curso
 LIMIT 5;
 
 -- cursos de uma escola (exemplo: 4 cursos; troque pelo CO_ENTIDADE desejado)
-SELECT i.no_entidade, c.co_curso, c.no_curso
-FROM instituicoes i
-JOIN instituicao_curso ic ON ic.instituicao_id = i.id
-JOIN cursos c ON c.id = ic.curso_id
+SELECT i.no_entidade, c.no_curso, c.no_area, ic.qt_matriculas
+FROM tb_instituicao_ensino i
+JOIN tb_instituicao_curso ic ON ic.instituicao_id = i.id
+JOIN tb_curso_tecnico c ON c.id = ic.curso_id
 WHERE i.co_entidade = 21004013
 ORDER BY c.no_curso;
+
+-- chaves estrangeiras
+SELECT conrelid::regclass AS tabela, conname, pg_get_constraintdef(oid)
+FROM pg_constraint
+WHERE contype = 'f'
+ORDER BY 1, 2;
 ```
 
 ## Comandos básicos do Docker
